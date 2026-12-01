@@ -13,14 +13,15 @@ class Baas_ocr:
         self.client = None
         self._init_client(ocr_needed)
 
-    def recognize_int(self, baas, region, log_info="", filter_score=0.2) -> int:
+    def recognize_int(self, baas, region, log_info="", filter_score=0.2, preprocess_img=None) -> int:
         res = self.get_region_res(
             baas=baas,
             region=region,
             language="en-us",
             log_info=log_info,
             candidates="0123456789",
-            filter_score=filter_score
+            filter_score=filter_score,
+            preprocess_img=preprocess_img
         )
         result = 0
         for i in range(0, len(res)):
@@ -54,8 +55,10 @@ class Baas_ocr:
                 temp += res[i]
         return temp
 
-    def get_region_res(self, baas, region, language='zh-cn', log_info="", candidates="", filter_score=0.2):
+    def get_region_res(self, baas, region, language='zh-cn', log_info="", candidates="", filter_score=0.2, preprocess_img=None):
         img = self.get_area_img(baas.latest_img_array, region, baas.ratio)
+        if preprocess_img is not None:
+            img = preprocess_img(img)
         res = self.ocr_for_single_line(
             language=language,
             log_info=log_info,
@@ -71,8 +74,7 @@ class Baas_ocr:
 
     def get_region_raw_res(self, img, region, language='CN', ratio=1.0, candidates=""):
         img = self.get_area_img(img, region, ratio)
-        res = self.ocr(language, img, candidates, 1)
-        return res
+        return self.ocr(language, img, candidates, 1)
 
     @staticmethod
     def is_chinese_char(char):
@@ -247,7 +249,7 @@ class Baas_ocr:
             shared_memory_name
         )
         if response.status_code == 200:
-            return response.text
+            return json.loads(response.text)
         else:
             logger.error("Ocr Error: " + response.text)
             raise OcrInternalError("Ocr Error: " + response.text)
