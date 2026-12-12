@@ -14,9 +14,13 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
+from core.exception import RuntimeInitializationError
+from core.utils import android_u2_serial, is_android_runtime
+
 from .conf import ConfigInitializer
 from .conf import resolve_config_dir
 from .injection import apply_service_injections, apply_startup_injections
+from .system_logging import system_log_path
 from .utils.broadcast import BroadcastChannel
 from .utils.timestamps import unix_timestamp_ms
 from .update import (
@@ -55,7 +59,7 @@ MAX_SHA_TEST_TIMEOUT = 10.0
 
 
 def _is_android_runtime() -> bool:
-    return os.getenv("BAAS_ANDROID", "").lower() in {"1", "true", "yes", "on"}
+    return is_android_runtime()
 
 
 def _coerce_sha_test_timeout(timeout: Any = None) -> float:
@@ -99,7 +103,7 @@ class _AndroidDisplayResizeGuard:
 
     @staticmethod
     def _serial() -> str:
-        return os.getenv("BAAS_ANDROID_U2_SERIAL", "127.0.0.1:7912").strip() or "127.0.0.1:7912"
+        return android_u2_serial()
 
     @staticmethod
     def _shell(command: str) -> Any:
@@ -110,7 +114,7 @@ class _AndroidDisplayResizeGuard:
         return u2.connect(target).shell(command)
 
     def activate(self, logger=None) -> None:
-        if not _is_android_runtime():
+        if not is_android_runtime():
             return
         target_size = self._target_size()
         if target_size is None:
@@ -133,7 +137,7 @@ class _AndroidDisplayResizeGuard:
                 logger.warning(exc)
 
     def release(self, logger=None) -> None:
-        if not _is_android_runtime():
+        if not is_android_runtime():
             return
         with self._lock:
             if self._active_count <= 0:
@@ -151,7 +155,7 @@ class _AndroidDisplayResizeGuard:
                 logger.error(exc)
 
     def force_restore(self, logger=None) -> None:
-        if not _is_android_runtime():
+        if not is_android_runtime():
             return
         with self._lock:
             self._active_count = 0
@@ -210,7 +214,7 @@ class ServiceRuntime:
         self._android_active_config_id: Optional[str] = None
         self._android_display_guard = _AndroidDisplayResizeGuard()
         self._android_restart_scheduled = False
-        self.is_all_data_initialized: bool = False
+        self._initialization = {"status": "initializing", "stage": "runtime"}
         self._plugin_manager = None
 
     @property
@@ -244,24 +248,50 @@ class ServiceRuntime:
         assert self._main is not None
         return self._main.logger.log_collector
 
+    @property
+    def is_all_data_initialized(self) -> bool:
+        return self._initialization["status"] == "ready"
+
+    def initialization_status(self) -> Dict[str, Any]:
+        # Take both fields from the same transition while the startup thread is running.
+        state = self._initialization.copy()
+        return {"runtime_initialization": state, "is_all_data_initialized": state["status"] == "ready"}
+
     def init_all_data(self, need_ocr_update_check=True):
-        """Initialize shared BAAS data and publish readiness when complete."""
+        """Publish a terminal result even when OCR fails after the server starts listening."""
         started = time.perf_counter()
-        assert self._main is not None
-        self._ensure_config()
-        config_ready = time.perf_counter()
-        status = self._main.init_all_data(need_ocr_update_check=need_ocr_update_check)
-        logging.getLogger(__name__).info(
-            "Runtime initialization ready=%s config_ms=%.1f ocr_and_static_ms=%.1f total_ms=%.1f",
-            bool(status), (config_ready - started) * 1000,
-            (time.perf_counter() - config_ready) * 1000,
-            (time.perf_counter() - started) * 1000,
-        )
-        if status:
-            self.is_all_data_initialized = True
-            self._status_bus.publish_threadsafe({
-                "is_all_data_initialized": True
-            })
+        logger = logging.getLogger(__name__)
+        self._initialization = {"status": "initializing", "stage": "runtime"}
+        stage = "config"
+        try:
+            self._ensure_config()
+            config_ready = time.perf_counter()
+            stage = "runtime"
+            assert self._main is not None
+            if not self._main.init_all_data(need_ocr_update_check=need_ocr_update_check):
+                raise RuntimeError("Backend data initialization failed")
+        except Exception as exc:
+            exc_stage = getattr(exc, "stage", None)
+            if isinstance(exc, RuntimeInitializationError):
+                stage = exc.stage
+            elif isinstance(exc_stage, str) and exc_stage:
+                stage = exc_stage
+            logger.exception("Runtime initialization ready=False stage=%s", stage)
+            self._initialization = {
+                "status": "failed",
+                "stage": stage,
+                "message": str(exc) or type(exc).__name__,
+                "log_path": str(system_log_path(self._project_root).resolve()),
+            }
+        else:
+            logger.info(
+                "Runtime initialization ready=True config_ms=%.1f ocr_and_static_ms=%.1f total_ms=%.1f",
+                (config_ready - started) * 1000,
+                (time.perf_counter() - config_ready) * 1000,
+                (time.perf_counter() - started) * 1000,
+            )
+            self._initialization = {"status": "ready", "stage": "runtime"}
+        self._status_bus.publish_threadsafe(self.initialization_status())
 
     def get_log_sources(self) -> List[Tuple[Any, str]]:
         """Return per-session logger queues with their provider scopes."""
@@ -708,7 +738,7 @@ class ServiceRuntime:
         Returns:
             Initialized ScrcpyClient.
         """
-        if os.getenv("BAAS_ANDROID", "").lower() in {"1", "true", "yes", "on"}:
+        if is_android_runtime():
             raise RuntimeError("Remote control is disabled on Android")
         from adbutils import adb
         from core.device.connection import Connection
@@ -733,7 +763,7 @@ class ServiceRuntime:
         Returns:
             Structured success/failure payload.
         """
-        if os.getenv("BAAS_ANDROID", "").lower() in {"1", "true", "yes", "on"}:
+        if is_android_runtime():
             return {"status": "disabled", "config_id": config_id, "result": 1}
         loop = asyncio.get_running_loop()
         session = await self.get_session(config_id)
@@ -756,7 +786,7 @@ class ServiceRuntime:
 
     @staticmethod
     async def detect_adb() -> List[str]:
-        if os.getenv("BAAS_ANDROID", "").lower() in {"1", "true", "yes", "on"}:
+        if is_android_runtime():
             configured = os.getenv("BAAS_ANDROID_ADB_SERIAL", "").strip()
             candidates = [configured] if configured else []
             candidates.extend(["127.0.0.1:5555", "localhost:5555"])
@@ -1068,7 +1098,7 @@ class ServiceRuntime:
             self._status_bus.publish_threadsafe({"version": payload})
 
     def _with_android_backend_restart(self, result: Dict[str, Any]) -> Dict[str, Any]:
-        if not (_is_android_runtime() and result.get("restart_required")):
+        if not (is_android_runtime() and result.get("restart_required")):
             return result
         delay = max(0.5, float(os.getenv("BAAS_ANDROID_RESTART_DELAY_SECONDS", "2.0")))
         scheduled = self._schedule_android_backend_restart(delay)
@@ -1104,7 +1134,7 @@ class ServiceRuntime:
         return await run_blocking(self._restart_backend_sync)
 
     def _restart_backend_sync(self) -> Dict[str, Any]:
-        if not _is_android_runtime():
+        if not is_android_runtime():
             return {"status": "skipped", "reason": "restart_backend is only handled inside Android runtime"}
         from android_backend import bootstrap
 
